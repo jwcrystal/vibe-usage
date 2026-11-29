@@ -88,9 +88,13 @@ test('OpenCode Go fetch sends the stored key as bearer auth and never leaks it',
     },
   });
 
-  assert.equal(requests.length, 1);
-  assert.equal(requests[0].url, 'https://opencode.ai/zen/go/v1/usage');
+  assert.deepEqual(requests.map(request => request.url), [
+    'https://opencode.ai/console/api/go/status',
+    'https://opencode.ai/zen/go/v1/usage',
+  ]);
   assert.equal(requests[0].options.headers.Authorization, 'Bearer sk-test-key');
+  assert.equal(requests[0].options.headers['x-org-id'], undefined);
+  assert.equal(requests[1].options.headers.Authorization, 'Bearer sk-test-key');
   assert.equal(result.status, 'ok');
   assert.equal(result.source, 'live');
   assert.equal(result.meters.length, 3);
@@ -113,7 +117,7 @@ test('OpenCode Go fetch reports missing logins without reaching the network', as
   assert.equal(missingDatabase.status, 'missing_credentials');
   assert.deepEqual(missingDatabase.meters, []);
 
-  credentialFixture(dataRoot, [{ integrationId: 'opencode', value: { type: 'key', key: 'sk-other' } }]);
+  credentialFixture(dataRoot, [{ integrationId: 'anthropic', value: { type: 'key', key: 'sk-other' } }]);
   const unrelatedCredential = await fetchOpenCodeGoQuota({
     environment: { VIBE_USAGE_OPENCODE_DIRS: dataRoot },
     home: '/definitely/missing-home',
@@ -121,6 +125,177 @@ test('OpenCode Go fetch reports missing logins without reaching the network', as
   });
   assert.equal(unrelatedCredential.status, 'missing_credentials');
   assert.equal(calls, 0);
+}));
+
+const CONSOLE_STATUS_URL = 'https://opencode.ai/console/api/go/status';
+
+function consolePayload(product = 'go') {
+  return {
+    product,
+    access: {
+      meters: {
+        fiveHour: { limitMicroCents: '1000000000', usedMicroCents: '100000000', resetsAt: '2026-11-29T17:56:19.000Z' },
+        week: { limitMicroCents: '2500000000', usedMicroCents: '500000000', resetsAt: '2026-11-30T00:00:00.000Z' },
+        month: { limitMicroCents: '5000000000', usedMicroCents: '2500000000', resetsAt: '2026-12-29T12:51:32.000Z' },
+      },
+    },
+  };
+}
+
+function consoleLogin(overrides = {}) {
+  return {
+    type: 'oauth',
+    access: 'console-access-token',
+    refresh: 'console-refresh-token',
+    expires: Date.parse('2026-12-29T12:00:00Z'),
+    metadata: {
+      server: 'https://opencode.ai/console',
+      orgID: 'wrk_test123',
+      accountID: 'acc_test',
+    },
+    ...overrides,
+  };
+}
+
+test('OpenCode Go reads the Console Go status for a Console sign-in and names the plan', async () => withFixture(async dataRoot => {
+  credentialFixture(dataRoot, [{ integrationId: 'opencode', value: consoleLogin() }]);
+  const requests = [];
+  const result = await fetchOpenCodeGoQuota({
+    environment: { VIBE_USAGE_OPENCODE_DIRS: dataRoot },
+    home: '/definitely/missing-home',
+    now: new Date('2026-11-29T12:00:00Z'),
+    fetchImpl: async (url, options) => {
+      requests.push({ url, options });
+      return jsonResponse(consolePayload());
+    },
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, CONSOLE_STATUS_URL);
+  assert.equal(requests[0].options.headers.Authorization, 'Bearer console-access-token');
+  assert.equal(requests[0].options.headers['x-org-id'], 'wrk_test123');
+  assert.equal(requests[0].options.redirect, 'error');
+  assert.equal(result.status, 'ok');
+  assert.equal(result.planLabel, 'Go');
+  assert.deepEqual(result.meters.map(meter => [meter.label, meter.utilization]), [
+    ['5h', 10],
+    ['7d', 20],
+    ['Month', 50],
+  ]);
+  assert.equal(result.meters[0].resetsAt, '2026-11-29T17:56:19.000Z');
+  assert.equal(result.dataAsOf, '2026-11-29T12:00:00.000Z');
+  assert.equal(JSON.stringify(result).includes('console-access-token'), false);
+  assert.equal(Object.keys(result).includes('cacheScope'), false);
+}));
+
+test('OpenCode Go names the Go Plus plan from the Console product', async () => withFixture(async dataRoot => {
+  credentialFixture(dataRoot, [{ integrationId: 'opencode', value: consoleLogin() }]);
+  const result = await fetchOpenCodeGoQuota({
+    environment: { VIBE_USAGE_OPENCODE_DIRS: dataRoot },
+    home: '/definitely/missing-home',
+    now: new Date('2026-11-29T12:00:00Z'),
+    fetchImpl: async () => jsonResponse(consolePayload('go-plus')),
+  });
+
+  assert.equal(result.status, 'ok');
+  assert.equal(result.planLabel, 'Go Plus');
+}));
+
+test('OpenCode Go reports an expired Console sign-in without a request', async () => withFixture(async dataRoot => {
+  credentialFixture(dataRoot, [{
+    integrationId: 'opencode',
+    value: consoleLogin({ expires: Date.parse('2026-11-01T00:00:00Z') }),
+  }]);
+  let calls = 0;
+  const result = await fetchOpenCodeGoQuota({
+    environment: { VIBE_USAGE_OPENCODE_DIRS: dataRoot },
+    home: '/definitely/missing-home',
+    now: new Date('2026-11-29T12:00:00Z'),
+    fetchImpl: async () => { calls += 1; return jsonResponse(consolePayload()); },
+  });
+
+  assert.equal(result.status, 'expired_credentials');
+  assert.match(result.message, /sign in again/);
+  assert.equal(calls, 0);
+}));
+
+test('OpenCode Go maps Console sign-in failures when no API key is available', async () => withFixture(async dataRoot => {
+  credentialFixture(dataRoot, [{ integrationId: 'opencode', value: consoleLogin() }]);
+  const fetch = (payload, status = 200) => fetchOpenCodeGoQuota({
+    environment: { VIBE_USAGE_OPENCODE_DIRS: dataRoot },
+    home: '/definitely/missing-home',
+    now: new Date('2026-11-29T12:00:00Z'),
+    fetchImpl: async () => jsonResponse(payload, status),
+  });
+
+  const unauthorized = await fetch({ type: 'error' }, 401);
+  assert.equal(unauthorized.status, 'unauthorized');
+  assert.match(unauthorized.message, /sign in again/);
+
+  const notEntitled = await fetch({ type: 'error' }, 403);
+  assert.equal(notEntitled.status, 'no_data');
+  assert.equal(notEntitled.emptyReason, 'notEntitled');
+
+  assert.equal((await fetch({ type: 'error' }, 500)).status, 'retryable_error');
+  // A reachable Console that answers without a Go plan is not a quota.
+  assert.equal((await fetch({ access: { meters: {} } })).status, 'retryable_error');
+}));
+
+test('OpenCode Go accepts an API key on the shared OpenCode integration', async () => withFixture(async dataRoot => {
+  credentialFixture(dataRoot, [{ integrationId: 'opencode', value: { type: 'key', key: 'sk-shared-key' } }]);
+  const requests = [];
+  const result = await fetchOpenCodeGoQuota({
+    environment: { VIBE_USAGE_OPENCODE_DIRS: dataRoot },
+    home: '/definitely/missing-home',
+    fetchImpl: async (url, options) => {
+      requests.push({ url, options });
+      return jsonResponse(consolePayload());
+    },
+  });
+
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].url, CONSOLE_STATUS_URL);
+  assert.equal(requests[0].options.headers.Authorization, 'Bearer sk-shared-key');
+  assert.equal(requests[0].options.headers['x-org-id'], undefined);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.planLabel, 'Go');
+}));
+
+test('OpenCode Go falls back to the usage API when the Console rejects a key', async () => withFixture(async dataRoot => {
+  credentialFixture(dataRoot, [{ integrationId: 'opencode', value: { type: 'key', key: 'sk-shared-key' } }]);
+  const requests = [];
+  const result = await fetchOpenCodeGoQuota({
+    environment: { VIBE_USAGE_OPENCODE_DIRS: dataRoot },
+    home: '/definitely/missing-home',
+    fetchImpl: async (url, options) => {
+      requests.push({ url, options });
+      return url === CONSOLE_STATUS_URL ? jsonResponse({ type: 'error' }, 404) : jsonResponse(usagePayload);
+    },
+  });
+
+  assert.deepEqual(requests.map(request => request.url), [CONSOLE_STATUS_URL, 'https://opencode.ai/zen/go/v1/usage']);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.meters.length, 3);
+}));
+
+test('OpenCode Go falls back to the Go key when the Console sign-in fails', async () => withFixture(async dataRoot => {
+  credentialFixture(dataRoot, [
+    { integrationId: 'opencode', value: consoleLogin() },
+    { integrationId: 'opencode-go', value: { type: 'key', key: 'sk-go-row-key' } },
+  ]);
+  const requests = [];
+  const result = await fetchOpenCodeGoQuota({
+    environment: { VIBE_USAGE_OPENCODE_DIRS: dataRoot },
+    home: '/definitely/missing-home',
+    now: new Date('2026-11-29T12:00:00Z'),
+    fetchImpl: async (url, options) => {
+      requests.push({ url, options });
+      return url === CONSOLE_STATUS_URL ? jsonResponse({ type: 'error' }, 401) : jsonResponse(usagePayload);
+    },
+  });
+
+  assert.equal(result.status, 'ok');
+  assert.equal(requests.at(-1).options.headers.Authorization, 'Bearer sk-go-row-key');
 }));
 
 test('OpenCode Go fetch maps authorization, entitlement, and transport failures', async () => withFixture(async dataRoot => {
