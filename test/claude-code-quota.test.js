@@ -841,3 +841,74 @@ test('a rate-limited OAuth read waits out Retry-After instead of retrying', asyn
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('the CLI probe carries the reset credits the OAuth route last saw', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'vibe-claude-reset-carry-'));
+  try {
+    writeCredentialStore(root, {
+      accessToken: 'test-token',
+      subscriptionType: 'pro',
+      expiresAt: Date.parse('2027-01-01T00:00:00Z'),
+    });
+    const environment = { VIBE_USAGE_QUOTA_CACHE_DIR: root };
+    const inventory = {
+      ...oauthPayload,
+      cedar_ember: { eligible: true, grants: [{
+        resets_left: 1, starts_at: '2026-11-01T00:00:00Z',
+        ends_at: '2026-12-10T00:00:00Z', paused: false,
+      }] },
+    };
+    const oauth = json => async () => ({ ok: true, status: 200, json: async () => json });
+    const offline = async () => { throw new Error('synthetic offline'); };
+    const binary = fakeClaude(root, successProtocol);
+    const probeEnvironment = { ...process.env, VIBE_USAGE_QUOTA_CACHE_DIR: root,
+      VIBE_USAGE_CLAUDE_BIN: binary };
+
+    const first = await fetchClaudeCodeQuota({
+      environment, ...credentialFree(root), now: new Date('2026-11-11T00:00:00Z'),
+      fetchImpl: oauth(inventory),
+    });
+    assert.equal(first.resetCredits, 1);
+
+    const probed = await fetchClaudeCodeQuota({
+      environment: probeEnvironment, ...credentialFree(root),
+      now: new Date('2026-11-12T00:00:00Z'), fetchImpl: offline,
+    });
+    assert.equal(probed.status, 'ok');
+    assert.equal(probed.resetCredits, 1);
+    assert.deepEqual(probed.resetCreditsAt, ['2026-12-10T00:00:00.000Z']);
+
+    // An ineligible answer means the inventory could not be read, not that it
+    // is empty: the remembered grant must survive it.
+    await fetchClaudeCodeQuota({
+      environment, ...credentialFree(root), now: new Date('2026-11-13T00:00:00Z'),
+      fetchImpl: oauth({ ...oauthPayload, cedar_ember: { eligible: false, grants: [] } }),
+    });
+    const ineligible = await fetchClaudeCodeQuota({
+      environment: probeEnvironment, ...credentialFree(root),
+      now: new Date('2026-11-13T01:00:00Z'), fetchImpl: offline,
+    });
+    assert.equal(ineligible.resetCredits, 1);
+
+    // Past the grant's expiry nothing is carried, even while the record exists.
+    const expired = await fetchClaudeCodeQuota({
+      environment: probeEnvironment, ...credentialFree(root),
+      now: new Date('2026-12-11T00:00:00Z'), fetchImpl: offline,
+    });
+    assert.equal(expired.status, 'ok');
+    assert.equal(expired.resetCredits, undefined);
+
+    // An eligible read that reports no grants is authoritative and clears it.
+    await fetchClaudeCodeQuota({
+      environment, ...credentialFree(root), now: new Date('2026-12-11T00:00:00Z'),
+      fetchImpl: oauth({ ...oauthPayload, cedar_ember: { eligible: true, grants: [] } }),
+    });
+    const cleared = await fetchClaudeCodeQuota({
+      environment: probeEnvironment, ...credentialFree(root),
+      now: new Date('2026-12-11T01:00:00Z'), fetchImpl: offline,
+    });
+    assert.equal(cleared.resetCredits, undefined);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -4,6 +4,7 @@ import { homedir, userInfo } from 'node:os';
 import { join } from 'node:path';
 import { findExecutableInDirectories, isExecutable, pathDelimiter } from '../executables.js';
 import { blockedUntil, cooldownKey, recordRateLimit, recordSuccess } from '../cooldown.js';
+import { loadResetCredits, quotaCacheScope, rememberResetCredits } from '../cache.js';
 import { quotaResult } from '../schema.js';
 import { claudeDesktopDataDirs } from '../../claude-roots.js';
 
@@ -746,8 +747,9 @@ async function requestOAuthUsage({ fetchImpl, url, headers }) {
   return send(url.split('?')[0]);
 }
 
-async function fetchClaudeOAuthQuota({ environment, home, now, fetchImpl, readKeychain }) {
-  const credential = await readClaudeCredentials({ environment, home, readKeychain });
+async function fetchClaudeOAuthQuota({
+  environment, home, now, fetchImpl, credential, tokenScope,
+}) {
   // No local login to read: nothing here can speak for the account, so the CLI
   // probe answers instead (it also covers API-key and cloud-provider logins).
   if (!credential) return null;
@@ -798,8 +800,14 @@ async function fetchClaudeOAuthQuota({ environment, home, now, fetchImpl, readKe
       return quotaResult({ id: PRODUCT_ID, status: 'retryable_error',
         message: `Claude usage request failed (${response.status})`, fetchedAt: now });
     }
-    const result = parseClaudeOAuthUsage(await response.json(), { plan, now });
+    const payload = await response.json();
+    const result = parseClaudeOAuthUsage(payload, { plan, now });
     if (result) {
+      // Only an eligible answer is authoritative about the inventory: an
+      // ineligible one (old CLI version) is "unknown" and must not clear it.
+      if (tokenScope && record(payload.cedar_ember) && payload.cedar_ember.eligible === true) {
+        rememberResetCredits(result, tokenScope, environment);
+      }
       recordSuccess(cooldown, { environment, home, now });
       return result;
     }
@@ -844,11 +852,23 @@ export async function fetchClaudeCodeQuota({
   fetchImpl = globalThis.fetch,
   readKeychain = readKeychainCredential,
 } = {}) {
-  const oauth = await fetchClaudeOAuthQuota({ environment, home, now, fetchImpl, readKeychain });
+  const credential = await readClaudeCredentials({ environment, home, readKeychain });
+  const token = typeof credential?.accessToken === 'string' ? credential.accessToken.trim() : '';
+  const tokenScope = token ? quotaCacheScope(PRODUCT_ID, token) : null;
+  const oauth = await fetchClaudeOAuthQuota({
+    environment, home, now, fetchImpl, credential, tokenScope,
+  });
   if (oauth?.status === 'ok') return oauth;
 
   const clim = await fetchClaudeCliQuota({ environment, home, now, spawnImpl, deadlineMs, termGraceMs });
-  if (clim.status === 'ok') return clim;
+  if (clim.status === 'ok') {
+    // The probe cannot see the reset-credit inventory; carry the last one the
+    // OAuth route reported for this same login while its expiry still holds.
+    const remembered = loadResetCredits(PRODUCT_ID, tokenScope, environment, now);
+    return remembered && clim.resetCredits === undefined
+      ? Object.assign(clim, remembered)
+      : clim;
+  }
 
   // Neither route produced windows. When OAuth had a login to read, its verdict
   // is the actionable one — it is the answer that speaks for the account (an

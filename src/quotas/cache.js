@@ -23,13 +23,51 @@ function loadDocument(environment) {
   }
 }
 
+function writeDocument(document, environment) {
+  try {
+    const path = cachePath(environment);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    const temporary = `${path}.${process.pid}.tmp`;
+    writeFileSync(temporary, `${JSON.stringify(document)}\n`, { encoding: 'utf8', mode: 0o600 });
+    renameSync(temporary, path);
+  } catch {
+    // The cache is disposable. A read-only home must not turn a successful
+    // provider response into a CLI failure.
+  }
+}
+
 function isRecord(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+// Reset credits are optional facts with an expiry. A cached or remembered
+// inventory only keeps what is still verifiable: a past date is a spent grant,
+// and a grant without a date cannot be checked at all.
+function liveResetCredits(raw, now) {
+  if (!Number.isInteger(raw?.resetCredits) || raw.resetCredits <= 0) return null;
+  if (!Array.isArray(raw.resetCreditsAt) || !raw.resetCreditsAt.length) {
+    return { resetCredits: raw.resetCredits };
+  }
+  const dates = raw.resetCreditsAt
+    .map(value => new Date(value))
+    .filter(date => !Number.isNaN(date.getTime()) && date > now)
+    .map(date => date.toISOString())
+    .sort();
+  if (!dates.length) return null;
+  return {
+    resetCredits: Math.min(raw.resetCredits, dates.length),
+    resetCreditsAt: dates,
+  };
+}
+
+export function quotaCacheScope(id, secret) {
+  return createHash('sha256').update(`${id}\0${secret}`).digest('hex');
+}
+
 export function attachCacheScope(result, secret) {
-  const scope = createHash('sha256').update(`${result.id}\0${secret}`).digest('hex');
-  Object.defineProperty(result, 'cacheScope', { value: scope, enumerable: false });
+  Object.defineProperty(result, 'cacheScope', {
+    value: quotaCacheScope(result.id, secret), enumerable: false,
+  });
   return result;
 }
 
@@ -50,6 +88,7 @@ export function loadCachedQuota(id, scope, environment = process.env, now = new 
       return true;
     });
     if (!meters.length) return null;
+    const credits = liveResetCredits(raw, now);
     return quotaResult({
       ...raw,
       id,
@@ -58,6 +97,8 @@ export function loadCachedQuota(id, scope, environment = process.env, now = new 
       source: 'cache',
       fetchedAt: raw.fetchedAt,
       dataAsOf: raw.dataAsOf || raw.fetchedAt,
+      resetCredits: credits?.resetCredits,
+      resetCreditsAt: credits?.resetCreditsAt,
     });
   } catch {
     return null;
@@ -69,23 +110,59 @@ export function saveCachedQuota(result, scope, environment = process.env) {
   try {
     // All disposable-cache work belongs inside the failure boundary, including
     // path resolution and updating a document recovered from disk.
-    const path = cachePath(environment);
     const document = loadDocument(environment) || { version: CACHE_VERSION, products: {} };
     document.products[result.id] = {
       id: result.id,
       status: 'ok',
       meters: result.meters,
       planLabel: result.planLabel,
+      resetCredits: result.resetCredits,
+      resetCreditsAt: result.resetCreditsAt,
+      creditBalance: result.creditBalance,
       fetchedAt: result.fetchedAt,
       dataAsOf: result.dataAsOf,
       scope,
     };
-    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-    const temporary = `${path}.${process.pid}.tmp`;
-    writeFileSync(temporary, `${JSON.stringify(document)}\n`, { encoding: 'utf8', mode: 0o600 });
-    renameSync(temporary, path);
+    writeDocument(document, environment);
   } catch {
     // The cache is disposable. A read-only home must not turn a successful
     // provider response into a CLI failure.
+  }
+}
+
+// A fallback route can be blind to an optional field: Claude's CLI probe
+// reports the windows but not the reset-credit inventory. Remember the
+// authoritative read so a blind answer does not erase what the account holds.
+export function rememberResetCredits(result, scope, environment = process.env) {
+  if (!scope || !result || result.status !== 'ok') return;
+  try {
+    const document = loadDocument(environment) || { version: CACHE_VERSION, products: {} };
+    if (!isRecord(document.remembered)) document.remembered = {};
+    if (Number.isInteger(result.resetCredits) && result.resetCredits > 0) {
+      document.remembered[result.id] = {
+        scope,
+        resetCredits: result.resetCredits,
+        resetCreditsAt: Array.isArray(result.resetCreditsAt) ? result.resetCreditsAt : [],
+      };
+    } else {
+      delete document.remembered[result.id];
+    }
+    writeDocument(document, environment);
+  } catch {
+    // Remembering is as disposable as the cache it lives beside.
+  }
+}
+
+export function loadResetCredits(id, scope, environment = process.env, now = new Date()) {
+  if (!scope) return null;
+  try {
+    const entry = loadDocument(environment)?.remembered?.[id];
+    if (!isRecord(entry) || entry.scope !== scope) return null;
+    const credits = liveResetCredits(entry, now);
+    // Only a dated inventory can be carried to another route: a blind route
+    // cannot prove an undated grant is still unspent.
+    return credits?.resetCreditsAt ? credits : null;
+  } catch {
+    return null;
   }
 }

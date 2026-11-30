@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { attachCacheScope, loadCachedQuota, saveCachedQuota } from '../src/quotas/cache.js';
+import { attachCacheScope, loadCachedQuota, loadResetCredits, quotaCacheScope,
+  rememberResetCredits, saveCachedQuota } from '../src/quotas/cache.js';
 import { fetchQuotaProducts } from '../src/quotas/registry.js';
 import { quotaResult } from '../src/quotas/schema.js';
 
@@ -152,6 +153,55 @@ for (const [name, meters, later] of [
     assert.equal(fetched.products[1].status, 'no_data');
   });
 }
+
+test('the cache keeps reset credits and only their live expiry dates', t => {
+  const f = fixture(t);
+  const future = new Date(now.getTime() + 86400000).toISOString();
+  const past = new Date(now.getTime() - 86400000).toISOString();
+  const result = sample({
+    meters: [{ id: 'unbounded', label: 'Usage', utilization: 25 }],
+    resetCredits: 3,
+    resetCreditsAt: [future, past],
+    creditBalance: 12.5,
+  });
+  saveCachedQuota(result, result.cacheScope, f.environment);
+  const cached = loadCachedQuota('zcode', result.cacheScope, f.environment, now);
+  assert.equal(cached.resetCredits, 1);
+  assert.deepEqual(cached.resetCreditsAt, [future]);
+  assert.equal(cached.creditBalance, 12.5);
+
+  // A date that passed while the entry sat in the cache is a spent grant.
+  const expired = loadCachedQuota('zcode', result.cacheScope, f.environment,
+    new Date(now.getTime() + 2 * 86400000));
+  assert.equal(expired?.resetCredits, undefined);
+});
+
+test('remembered reset credits are scoped, expire, and clear on an authoritative read', t => {
+  const f = fixture(t);
+  const scope = quotaCacheScope('claude-code', 'synthetic-credential');
+  const other = quotaCacheScope('claude-code', 'another-credential');
+  const future = new Date(now.getTime() + 86400000).toISOString();
+  const meter = [{ id: 'five-hour', label: '5h', utilization: 1 }];
+  const remember = (overrides = {}) => rememberResetCredits(
+    quotaResult({ id: 'claude-code', status: 'ok', fetchedAt: now, meters: meter, ...overrides }),
+    scope, f.environment);
+
+  remember({ resetCredits: 1, resetCreditsAt: [future] });
+  assert.deepEqual(loadResetCredits('claude-code', scope, f.environment, now),
+    { resetCredits: 1, resetCreditsAt: [future] });
+  // The record belongs to the login that produced it.
+  assert.equal(loadResetCredits('claude-code', other, f.environment, now), null);
+  assert.equal(loadResetCredits('claude-code', scope, f.environment,
+    new Date(now.getTime() + 2 * 86400000)), null);
+
+  // An authoritative read with no inventory clears the record.
+  remember();
+  assert.equal(loadResetCredits('claude-code', scope, f.environment, now), null);
+
+  // An undated inventory cannot be checked against a spend, so it stays home.
+  remember({ resetCredits: 2 });
+  assert.equal(loadResetCredits('claude-code', scope, f.environment, now), null);
+});
 
 test('malformed cached meters are misses, not aggregate failures', async t => {
   const f = fixture(t);
