@@ -221,6 +221,29 @@ test('OpenCode reads the 2.x session_message projection without a legacy message
   assert.equal(result.sessions[0].messageCount, 2);
 }));
 
+test('OpenCode reads more session_message rows than a spread call can carry', async () => fixture(async (root, primary) => {
+  mkdirSync(primary, { recursive: true });
+  // Real 2.x stores pass 100k rows; spreading that many into Array#push throws
+  // "Maximum call stack size exceeded" before any bucket is produced.
+  const count = 150000;
+  execSql(join(primary, 'opencode.db'), `
+    CREATE TABLE session_v2 (id TEXT PRIMARY KEY, directory TEXT, time_created INTEGER, fork_session_id TEXT);
+    CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, time_created INTEGER, data TEXT);
+    INSERT INTO session_v2 VALUES ('ses_bulk', '/work/bulk-project', ${start}, NULL);
+    WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < ${count})
+    INSERT INTO session_message
+      SELECT 'msg_' || x, 'ses_bulk', 'assistant', ${start},
+        json_object('time', json_object('created', ${start}),
+          'model', json_object('id', 'bulk-model', 'providerID', 'bulk-provider'),
+          'tokens', json_object('input', 1, 'output', 1))
+      FROM n;`);
+  const result = await parse();
+  assert.equal(result.skipped, undefined);
+  assert.equal(result.buckets.length, 1);
+  assert.equal(result.buckets[0].inputTokens, count);
+  assert.equal(result.buckets[0].outputTokens, count);
+}));
+
 test('OpenCode ignores fork copies already counted in the parent session', async () => fixture(async (root, primary) => {
   const forkedAt = start + 5000;
   sqliteV2(primary, {

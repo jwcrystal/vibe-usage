@@ -47,13 +47,15 @@ function readSqlite(path) {
     }
     // Read both shapes when a migrated store keeps both: copies are merged by
     // (session, message id), and the legacy row is seen first so an equal copy
-    // never renames a project that earlier uploads already used.
-    const rows = [];
-    if (tables.has('message')) rows.push(...queryDbJson(path, V1_QUERY));
+    // never renames a project that earlier uploads already used. Concat rather
+    // than push(...rows): a real 2.x store passes the engine's argument limit
+    // and throws "Maximum call stack size exceeded" before producing a bucket.
+    let rows = [];
+    if (tables.has('message')) rows = rows.concat(queryDbJson(path, V1_QUERY));
     if (tables.has('session_message')) {
       const sessionTable = tables.has('session_v2') ? 'session_v2'
         : (tables.has('session') ? 'session' : null);
-      rows.push(...queryDbJson(path, v2Query(sessionTable)));
+      rows = rows.concat(queryDbJson(path, v2Query(sessionTable)));
     }
     return { rows, forks: readForkedSessions(path, tables) };
   } catch (err) {
